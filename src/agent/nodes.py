@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 13048)
-Total output lines: 1205
-
 """Graph nodes that turn a hiring request into structured state."""
 
 import json
@@ -480,7 +477,273 @@ def make_fetch_postings_node(
                 )
 
             messages.extend(tool_messages)
-            if len(postings)…3048 tokens truncated…put]
+            if len(postings) >= target:
+                stop_reason = "target reached"
+                break
+            if len(exhausted_titles) == len(planned_titles):
+                stop_reason = "all planned title searches were exhausted"
+                break
+            if requests_this_round == 0:
+                stop_reason = "the model repeated or proposed no valid searches"
+                break
+            if successful_calls_this_round == 0:
+                stop_reason = "all searches in the last round failed"
+                break
+
+            # Give the model counts and query history, not all posting descriptions.
+            messages.append(
+                HumanMessage(
+                    content=json.dumps(
+                        {
+                            "unique_postings_collected": len(postings),
+                            "target_postings": target,
+                            "completed_title_pages": sorted(completed_queries),
+                            "exhausted_titles": sorted(exhausted_titles),
+                            "next_action": "Choose the next page or title variant if more postings are needed.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            )
+        else:
+            stop_reason = "the search decision limit was reached"
+
+        if len(postings) < target:
+            notes.append(
+                f"Fetched {len(postings)} unique postings, below the target of {target}; {stop_reason}."
+            )
+        retry_count = state.get("retry_count", 0)
+        if len(postings) < MIN_POSTINGS_FOR_ANALYSIS and retry_count >= MAX_BROADENING_ATTEMPTS:
+            retry_note = (
+                f"Continued with {len(postings)} postings after "
+                f"{MAX_BROADENING_ATTEMPTS} broadening attempts."
+            )
+            if retry_note not in notes:
+                notes.append(retry_note)
+        return {"postings": postings, "run_notes": notes}
+
+    return fetch_postings
+
+
+def make_broaden_search_node(
+    model: BaseChatModel,
+) -> Callable[[TalentMarketState], dict[str, Any]]:
+    """Create one bounded expansion of dates, title variants, and search location."""
+    structured_model = model.with_structured_output(SearchPlan)
+
+    def broaden_search(state: TalentMarketState) -> dict[str, Any]:
+        """Widen the search plan and remove seniority before another fetch pass."""
+        raw_plan = state.get("search_plan")
+        if not raw_plan:
+            raise ValueError("The graph state must include a search_plan before broadening.")
+        current_plan = SearchPlan.model_validate(raw_plan)
+        attempt = state.get("retry_count", 0) + 1
+        next_date_range = min(current_plan.max_days_old * 2, 365)
+        context = {
+            "raw_request": state.get("raw_request", ""),
+            "role": state.get("role"),
+            "current_seniority": state.get("seniority"),
+            "current_plan": current_plan.model_dump(),
+            "user_answers": state.get("user_answers", {}),
+            "run_notes": state.get("run_notes", []),
+            "unique_postings_collected": len(state.get("postings", [])),
+            "broadening_attempt": attempt,
+        }
+        broadened = structured_model.invoke(
+            [
+                SystemMessage(
+                    content=(
+                        "Broaden a job search that returned too few unique postings. Return two or three "
+                        "closely related title variants, including at least one broader or new variant. "
+                        "Remove seniority wording from title variants. If the current location is a small "
+                        "place, choose a nearby larger city or broader area; if it is already a region, keep "
+                        "it. Keep the same country. The caller will widen the date window and preserve the "
+                        "posting target. Do not choose an unrelated role or a farther country."
+                    )
+                ),
+                HumanMessage(content=json.dumps(context, ensure_ascii=False)),
+            ]
+        )
+
+        # Widen dates in code so every retry increases the window predictably.
+        updated_plan = broadened.model_copy(
+            update={
+                "country_code": current_plan.country_code,
+                "max_days_old": next_date_range,
+                "target_postings": current_plan.target_postings,
+            }
+        )
+        old_location = current_plan.location
+        notes = list(state.get("run_notes", []))
+        notes.append(
+            f"Broadening attempt {attempt}/{MAX_BROADENING_ATTEMPTS}: expanded the date window to "
+            f"{next_date_range} days, removed the seniority filter, added broader title variants, and "
+            f"searched '{updated_plan.location}' (previously '{old_location}')."
+        )
+        return {
+            "search_plan": updated_plan.model_dump(),
+            "location": updated_plan.location,
+            "seniority": None,
+            "retry_count": attempt,
+            "run_notes": notes,
+        }
+
+    return broaden_search
+
+
+def make_relevance_filter_node(
+    model: BaseChatModel,
+) -> Callable[[TalentMarketState], dict[str, Any]]:
+    """Create a cheap keyword filter with LLM checks only for borderline matches."""
+    structured_model = model.with_structured_output(RelevanceBatch)
+
+    def filter_relevance(state: TalentMarketState) -> dict[str, Any]:
+        """Drop obvious mismatches and keep postings relevant to the requested role."""
+        raw_plan = state.get("search_plan")
+        if not raw_plan:
+            raise ValueError("The graph state must include a search_plan before relevance filtering.")
+        plan = SearchPlan.model_validate(raw_plan)
+        postings = state.get("postings", [])
+        variants = [state.get("role", ""), *plan.title_variants]
+
+        keep_indices: set[int] = set()
+        borderline: list[tuple[int, dict[str, Any]]] = []
+        for index, posting in enumerate(postings):
+            if not isinstance(posting, dict):
+                continue
+            quick_result = _cheap_relevance(posting, variants)
+            if quick_result == "relevant":
+                keep_indices.add(index)
+            elif quick_result == "borderline":
+                borderline.append((index, posting))
+
+        decisions: dict[int, bool] = {}
+        for start in range(0, len(borderline), RELEVANCE_LLM_BATCH_SIZE):
+            batch = borderline[start : start + RELEVANCE_LLM_BATCH_SIZE]
+            prompt_postings = [
+                {
+                    "posting_index": index,
+                    "title": posting.get("title", ""),
+                    "company": posting.get("company", ""),
+                    "location": posting.get("location", ""),
+                    "description": posting.get("description", ""),
+                }
+                for index, posting in batch
+            ]
+            result = structured_model.invoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "Decide whether each job posting is genuinely relevant to the requested role. "
+                            "Use the title and description, not just one shared generic word. Treat the role "
+                            "and title variants as evidence of the intended work. Keep related specialties; "
+                            "reject different occupations that only share incidental keywords. Return one "
+                            "decision for each supplied posting_index, copying its index exactly."
+                        )
+                    ),
+                    HumanMessage(
+                        content=json.dumps(
+                            {
+                                "role": state.get("role"),
+                                "title_variants": variants,
+                                "location": state.get("location"),
+                                "borderline_postings": prompt_postings,
+                            },
+                            ensure_ascii=False,
+                        )
+                    ),
+                ]
+            )
+            for decision in result.decisions:
+                if any(decision.posting_index == index for index, _ in batch):
+                    decisions[decision.posting_index] = decision.relevant
+
+        missing_decisions = 0
+        for index, _ in borderline:
+            if decisions.get(index, True):
+                # Keep a borderline posting if the model omitted its decision.
+                keep_indices.add(index)
+                if index not in decisions:
+                    missing_decisions += 1
+
+        filtered = [
+            posting
+            for index, posting in enumerate(postings)
+            if index in keep_indices and isinstance(posting, dict)
+        ]
+        dropped = len(postings) - len(filtered)
+        notes = list(state.get("run_notes", []))
+        notes.append(f"Relevance filter dropped {dropped} of {len(postings)} postings.")
+        if missing_decisions:
+            notes.append(
+                f"Kept {missing_decisions} borderline postings without an LLM relevance decision."
+            )
+        return {"postings": filtered, "run_notes": notes}
+
+    return filter_relevance
+
+
+def make_salary_analysis_node() -> Callable[[TalentMarketState], dict[str, Any]]:
+    """Create a pure-Python salary node that adds pay statistics and traceable notes."""
+
+    def analyze_salary(state: TalentMarketState) -> dict[str, Any]:
+        """Normalize available salary values without sending them to an LLM."""
+        currency = state.get("currency") or "INR"
+        salary_results, salary_notes = analyze_salaries(
+            state.get("postings", []),
+            target_currency=currency,
+        )
+        # Preserve other analyses when later nodes add demand and skills evidence.
+        analysis_results = dict(state.get("analysis_results") or {})
+        analysis_results["salary"] = salary_results
+        return {
+            "analysis_results": analysis_results,
+            "currency": salary_results["currency"],
+            "run_notes": [*state.get("run_notes", []), *salary_notes],
+        }
+
+    return analyze_salary
+
+
+def make_skills_analysis_node(
+    model: BaseChatModel,
+) -> Callable[[TalentMarketState], dict[str, Any]]:
+    """Create structured per-posting skill extraction with deterministic ranking."""
+    structured_model = model.with_structured_output(BatchAnalysis)
+
+    def analyze_skills(state: TalentMarketState) -> dict[str, Any]:
+        """Extract evidenced skills, then count them once per relevant posting."""
+        postings = [
+            posting for posting in state.get("postings", []) if isinstance(posting, dict)
+        ]
+        posting_ids = _skill_posting_ids(postings)
+        skills_by_posting: dict[str, list[str]] = {posting_id: [] for posting_id in posting_ids}
+        notes = list(state.get("run_notes", []))
+
+        if not postings:
+            notes.append("No relevant postings were available for skills extraction.")
+        else:
+            model_input = [
+                {
+                    "posting_id": posting_id,
+                    "title": posting.get("title", ""),
+                    "description": posting.get("description", ""),
+                }
+                for posting_id, posting in zip(posting_ids, postings, strict=True)
+            ]
+            if len(model_input) > SKILLS_BATCH_THRESHOLD:
+                # Long descriptions can fill the context window, so bound each call to 50 postings.
+                batches = [
+                    model_input[index : index + SKILLS_BATCH_SIZE]
+                    for index in range(0, len(model_input), SKILLS_BATCH_SIZE)
+                ]
+                notes.append(
+                    f"Analyzed {len(model_input)} postings in {len(batches)} skill batches of up to "
+                    f"{SKILLS_BATCH_SIZE} to stay within the model context window. LangGraph's Send API "
+                    "could parallelize these batches in a future version."
+                )
+            else:
+                batches = [model_input]
 
             returned_ids: set[str] = set()
             for batch in batches:
