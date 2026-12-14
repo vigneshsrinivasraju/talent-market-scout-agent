@@ -1,0 +1,8 @@
+langchain
+langchain-google-genai>=4.6.0,<5
+langchain-openai
+langgraph
+pydantic
+python-dotenv
+requests
+streamlit
