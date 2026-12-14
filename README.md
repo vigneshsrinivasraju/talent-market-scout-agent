@@ -12,12 +12,6 @@ The graph handles intake, clarification, search planning, Adzuna tool calls, up 
 
 The Data Analyst Bangalore sample is a live Adzuna-backed run from 14 December 2026. The Engineer Texas sample is an illustrative offline example; it is labeled synthetic throughout.
 
-## Assessment constraints
-
-- Keep API keys in a local `.env` file; commit only placeholder values in `.env.example`.
-- Do not add the assessment PDF to this repository.
-- Build the market analysis from job postings and explainable logic.
-
 ## Setup
 
 Create and activate a virtual environment, then install the dependencies:
